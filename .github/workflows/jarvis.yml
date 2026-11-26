@@ -1,0 +1,56 @@
+# Baut die XiaoZhi-Firmware fuer Jeans Speaker (Waveshare ESP32-S3-AUDIO-Board):
+#   - Weckwort "Jarvis" statt "Ni hao Xiaozhi"
+#   - alles auf Deutsch
+#   - kurzer "Ich hoere zu"-Ton nach dem Weckwort
+#   - Server-Adresse fest eingebaut (Jarvis-PC, nichts nach China)
+# Startet automatisch, wenn im Zweig "jarvis" etwas gespeichert wird.
+name: Jarvis-Firmware
+
+on:
+  push:
+    branches: [jarvis]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bauen:
+    runs-on: ubuntu-latest
+    container: espressif/idf:release-v6.1
+    steps:
+      - name: Quellcode holen
+        uses: actions/checkout@v4
+
+      - name: Einstellungen fuer Jarvis eintragen
+        shell: bash
+        run: |
+          python3 - <<'PYEOF'
+          import json
+          pfad = "main/boards/waveshare/esp32-s3-audio-board/config.json"
+          with open(pfad, encoding="utf-8") as f:
+              daten = json.load(f)
+          for build in daten["builds"]:
+              if build["name"] == "esp32-s3-audio-board":
+                  build["sdkconfig_append"] += [
+                      'CONFIG_OTA_URL="http://192.168.178.6:8003/xiaozhi/ota/"',
+                      "CONFIG_SEND_WAKE_WORD_DATA=n",
+                      "CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS=n",
+                  ]
+          with open(pfad, "w", encoding="utf-8") as f:
+              json.dump(daten, f, indent=4, ensure_ascii=False)
+          print(open(pfad, encoding="utf-8").read())
+          PYEOF
+
+      - name: Firmware bauen
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          . "$IDF_PATH/export.sh"
+          python scripts/build.py waveshare/esp32-s3-audio-board --name esp32-s3-audio-board --language de-DE --wake-word wn9_jarvis_tts
+
+      - name: Firmware zum Herunterladen bereitstellen
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-firmware
+          path: build/merged-binary.bin
