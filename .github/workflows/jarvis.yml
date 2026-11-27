@@ -3,6 +3,7 @@
 #   - alles auf Deutsch
 #   - kurzer "Ich hoere zu"-Ton nach dem Weckwort
 #   - Server-Adresse fest eingebaut (Jarvis-PC, nichts nach China)
+#   - e-Paper-Augen (Waveshare 2.13" HAT V4) fuer den Knubbel-Roboter (27.11.)
 # Startet automatisch, wenn im Zweig "jarvis" etwas gespeichert wird.
 name: Jarvis-Firmware
 
@@ -40,6 +41,471 @@ jobs:
           with open(pfad, "w", encoding="utf-8") as f:
               json.dump(daten, f, indent=4, ensure_ascii=False)
           print(open(pfad, encoding="utf-8").read())
+          PYEOF
+
+      - name: Jarvis-Augen (e-Paper) einbauen
+        shell: bash
+        run: |
+          cat > main/boards/waveshare/esp32-s3-audio-board/jarvis_augen.h <<'AUGEN_H_ENDE'
+          // Jarvis-Augen: zeigt auf dem Waveshare 2.13" e-Paper HAT V4 (SSD1680, 122x250)
+          // zwei Roboter-Augen statt Text. Eigener kleiner Treiber, kein LVGL.
+          #pragma once
+
+          #include "display.h"
+          #include <driver/gpio.h>
+          #include <driver/spi_master.h>
+          #include <freertos/FreeRTOS.h>
+          #include <freertos/task.h>
+          #include <atomic>
+
+          class JarvisAugen : public Display {
+          public:
+              JarvisAugen(spi_host_device_t host, gpio_num_t cs, gpio_num_t dc, gpio_num_t rst, gpio_num_t busy);
+
+              void SetupUI() override;
+              bool SetEmotion(const char* emotion) override;
+              void SetStatus(const char* status) override {}
+              void ShowNotification(const char* notification, int duration_ms = 3000) override {}
+              void SetChatMessage(const char* role, const char* content) override {}
+              void SetTheme(Theme* theme) override {}
+              bool IsMonochrome() const override { return true; }
+
+              enum Gesicht { OFFEN = 0, ZU, SCHLAF, FROH, TRAURIG, WUETEND, STAUNEN, DENKEN, KEIN = 99 };
+
+          private:
+              bool Lock(int timeout_ms = 0) override { return true; }
+              void Unlock() override {}
+
+              static void TaskStart(void* arg);
+              void Schleife();
+              Gesicht Wunsch(int64_t jetzt_ms);
+
+              // Zeichnen (Querformat 250 x 122, Ursprung oben links)
+              void Leeren();
+              void Punkt(int x, int y, bool schwarz);
+              void Ellipse(int cx, int cy, int rx, int ry, bool schwarz);
+              void Ring(int cx, int cy, int rx, int ry, int dicke, int haelfte);
+              void WegOberhalb(int x0, int y0, int x1, int y1);
+              void Linie(int x0, int y0, int x1, int y1, int dicke);
+              void Zeichne(Gesicht g);
+
+              // e-Paper
+              void Befehl(uint8_t b);
+              void Daten(const uint8_t* d, size_t n);
+              void Daten1(uint8_t d) { Daten(&d, 1); }
+              bool Warten(int max_ms);
+              void Reset();
+              void Fenster();
+              void VollInit();
+              void VollZeigen();
+              void TeilZeigen();
+              void Schlafen();
+
+              spi_device_handle_t spi_ = nullptr;
+              gpio_num_t dc_, rst_, busy_;
+              uint8_t* bild_ = nullptr;
+              std::atomic<int> gefuehl_{KEIN};
+              int teil_zaehler_ = 0;
+              int64_t letzte_aktiv_ms_ = 0;
+              bool kaputt_ = false;
+          };
+          AUGEN_H_ENDE
+          cat > main/boards/waveshare/esp32-s3-audio-board/jarvis_augen.cc <<'AUGEN_CC_ENDE'
+          // Jarvis-Augen fuer Jeans Knubbel-Roboter (Waveshare 2.13" e-Paper HAT V4, SSD1680)
+          #include "jarvis_augen.h"
+          #include "application.h"
+
+          #include <algorithm>
+          #include <cmath>
+          #include <cstring>
+          #include <esp_heap_caps.h>
+          #include <esp_log.h>
+          #include <esp_random.h>
+          #include <esp_timer.h>
+
+          #define TAG "JarvisAugen"
+
+          // 1 = Bild um 180 Grad drehen (falls das HAT andersherum eingebaut ist)
+          #ifndef JARVIS_AUGEN_DREHEN
+          #define JARVIS_AUGEN_DREHEN 0
+          #endif
+
+          namespace {
+          constexpr int PANEL_B = 122;              // Panel-Breite (Pixel)
+          constexpr int PANEL_H = 250;              // Panel-Hoehe (Zeilen)
+          constexpr int ZEILE = 16;                 // Bytes pro Zeile (128 Bit)
+          constexpr int BILD = ZEILE * PANEL_H;     // 4000 Bytes
+          constexpr int W = 250;                    // Querformat
+          constexpr int H = 122;
+          constexpr int LX = 78, RX = 172, MY = 61; // Augenmitten
+          constexpr int64_t WACH_MS = 120000;       // so lange offene Augen nach dem letzten Gespraech
+          constexpr int VOLL_NACH = 150;            // spaetestens nach so vielen Teil-Updates voll auffrischen
+          }
+
+          JarvisAugen::JarvisAugen(spi_host_device_t host, gpio_num_t cs, gpio_num_t dc, gpio_num_t rst, gpio_num_t busy)
+              : dc_(dc), rst_(rst), busy_(busy) {
+              width_ = W;
+              height_ = H;
+
+              gpio_config_t aus = {};
+              aus.pin_bit_mask = (1ULL << dc) | (1ULL << rst);
+              aus.mode = GPIO_MODE_OUTPUT;
+              gpio_config(&aus);
+              gpio_set_level(rst_, 1);
+
+              gpio_config_t ein = {};
+              ein.pin_bit_mask = (1ULL << busy);
+              ein.mode = GPIO_MODE_INPUT;
+              ein.pull_down_en = GPIO_PULLDOWN_ENABLE;   // ohne Display: BUSY = 0, nichts haengt
+              gpio_config(&ein);
+
+              spi_device_interface_config_t dev = {};
+              dev.clock_speed_hz = 4 * 1000 * 1000;      // gemuetlich, wegen Dupont-Kabeln
+              dev.mode = 0;
+              dev.spics_io_num = cs;
+              dev.queue_size = 1;
+              if (spi_bus_add_device(host, &dev, &spi_) != ESP_OK) {
+                  ESP_LOGE(TAG, "SPI-Geraet konnte nicht angelegt werden");
+                  kaputt_ = true;
+              }
+          }
+
+          void JarvisAugen::SetupUI() {
+              Display::SetupUI();
+              xTaskCreate(TaskStart, "augen", 4096, this, 2, nullptr);
+          }
+
+          bool JarvisAugen::SetEmotion(const char* e) {
+              if (e == nullptr) return false;
+              static const struct { const char* name; int g; } tabelle[] = {
+                  {"happy", FROH}, {"laughing", FROH}, {"funny", FROH}, {"loving", FROH},
+                  {"kissy", FROH}, {"delicious", FROH}, {"relaxed", FROH}, {"confident", FROH},
+                  {"cool", FROH}, {"silly", FROH}, {"winking", FROH},
+                  {"sad", TRAURIG}, {"crying", TRAURIG}, {"embarrassed", TRAURIG},
+                  {"angry", WUETEND},
+                  {"surprised", STAUNEN}, {"shocked", STAUNEN},
+                  {"thinking", DENKEN}, {"confused", DENKEN},
+                  {"sleepy", SCHLAF},
+              };
+              int g = KEIN;
+              for (auto& t : tabelle) {
+                  if (strcmp(e, t.name) == 0) { g = t.g; break; }
+              }
+              gefuehl_ = g;
+              return true;
+          }
+
+          void JarvisAugen::TaskStart(void* arg) {
+              static_cast<JarvisAugen*>(arg)->Schleife();
+          }
+
+          JarvisAugen::Gesicht JarvisAugen::Wunsch(int64_t jetzt) {
+              auto zustand = Application::GetInstance().GetDeviceState();
+              if (zustand != kDeviceStateIdle) letzte_aktiv_ms_ = jetzt;
+              int g = gefuehl_;
+              switch (zustand) {
+                  case kDeviceStateIdle:
+                      return (jetzt - letzte_aktiv_ms_ > WACH_MS) ? SCHLAF : OFFEN;
+                  case kDeviceStateListening:
+                      return g != KEIN ? (Gesicht)g : OFFEN;
+                  case kDeviceStateSpeaking:
+                      return g != KEIN ? (Gesicht)g : FROH;
+                  case kDeviceStateFatalError:
+                      return TRAURIG;
+                  default:
+                      return DENKEN;
+              }
+          }
+
+          void JarvisAugen::Schleife() {
+              bild_ = (uint8_t*)heap_caps_malloc(BILD, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+              if (bild_ == nullptr || kaputt_) {
+                  ESP_LOGE(TAG, "Kein Speicher oder kein SPI - Augen aus");
+                  vTaskDelete(nullptr);
+                  return;
+              }
+              int64_t jetzt = esp_timer_get_time() / 1000;
+              letzte_aktiv_ms_ = jetzt;
+
+              Gesicht aktuell = DENKEN;
+              Leeren();
+              Zeichne(aktuell);
+              VollInit();
+              VollZeigen();
+              Schlafen();
+              ESP_LOGI(TAG, "Augen gestartet");
+
+              int64_t blinzeln = jetzt + 4000 + esp_random() % 6000;
+
+              while (!kaputt_) {
+                  vTaskDelay(pdMS_TO_TICKS(100));
+                  jetzt = esp_timer_get_time() / 1000;
+                  Gesicht g = Wunsch(jetzt);
+
+                  if (g != aktuell) {
+                      Leeren();
+                      Zeichne(g);
+                      if ((g == SCHLAF && teil_zaehler_ >= 10) || teil_zaehler_ >= VOLL_NACH) {
+                          VollInit();
+                          VollZeigen();
+                          teil_zaehler_ = 0;
+                      } else {
+                          TeilZeigen();
+                          teil_zaehler_++;
+                      }
+                      Schlafen();
+                      aktuell = g;
+                      blinzeln = jetzt + 3000 + esp_random() % 6000;
+                      continue;
+                  }
+
+                  if (aktuell == OFFEN && jetzt >= blinzeln) {
+                      Leeren();
+                      Zeichne(ZU);
+                      TeilZeigen();
+                      Leeren();
+                      Zeichne(OFFEN);
+                      TeilZeigen();
+                      Schlafen();
+                      teil_zaehler_ += 2;
+                      blinzeln = jetzt + 4000 + esp_random() % 6000;
+                  }
+              }
+              ESP_LOGE(TAG, "Display antwortet nicht (BUSY) - Augen aus");
+              vTaskDelete(nullptr);
+          }
+
+          // ---------------- Zeichnen ----------------
+
+          void JarvisAugen::Leeren() { memset(bild_, 0xFF, BILD); }
+
+          void JarvisAugen::Punkt(int x, int y, bool schwarz) {
+              if (x < 0 || x >= W || y < 0 || y >= H) return;
+          #if JARVIS_AUGEN_DREHEN
+              int spalte = y;
+              int zeile = PANEL_H - 1 - x;
+          #else
+              int spalte = PANEL_B - 1 - y;
+              int zeile = x;
+          #endif
+              uint8_t& b = bild_[zeile * ZEILE + (spalte >> 3)];
+              uint8_t bit = 0x80 >> (spalte & 7);
+              if (schwarz) b &= ~bit; else b |= bit;
+          }
+
+          void JarvisAugen::Ellipse(int cx, int cy, int rx, int ry, bool schwarz) {
+              for (int y = cy - ry; y <= cy + ry; y++) {
+                  for (int x = cx - rx; x <= cx + rx; x++) {
+                      float dx = (float)(x - cx) / rx, dy = (float)(y - cy) / ry;
+                      if (dx * dx + dy * dy <= 1.0f) Punkt(x, y, schwarz);
+                  }
+              }
+          }
+
+          // haelfte: 0 = ganz, 1 = nur obere Haelfte, 2 = nur untere Haelfte
+          void JarvisAugen::Ring(int cx, int cy, int rx, int ry, int d, int haelfte) {
+              for (int y = cy - ry; y <= cy + ry; y++) {
+                  if (haelfte == 1 && y > cy) continue;
+                  if (haelfte == 2 && y < cy) continue;
+                  for (int x = cx - rx; x <= cx + rx; x++) {
+                      float ax = (float)(x - cx) / rx, ay = (float)(y - cy) / ry;
+                      float ix = (float)(x - cx) / (rx - d), iy = (float)(y - cy) / (ry - d);
+                      if (ax * ax + ay * ay <= 1.0f && ix * ix + iy * iy > 1.0f) Punkt(x, y, true);
+                  }
+              }
+          }
+
+          void JarvisAugen::Linie(int x0, int y0, int x1, int y1, int d) {
+              float r = d / 2.0f;
+              int xa = std::min(x0, x1) - d, xb = std::max(x0, x1) + d;
+              int ya = std::min(y0, y1) - d, yb = std::max(y0, y1) + d;
+              float vx = x1 - x0, vy = y1 - y0, ll = vx * vx + vy * vy;
+              for (int y = ya; y <= yb; y++) {
+                  for (int x = xa; x <= xb; x++) {
+                      float t = ll > 0 ? ((x - x0) * vx + (y - y0) * vy) / ll : 0;
+                      t = std::max(0.0f, std::min(1.0f, t));
+                      float px = x0 + t * vx - x, py = y0 + t * vy - y;
+                      if (px * px + py * py <= r * r) Punkt(x, y, true);
+                  }
+              }
+          }
+
+          // alles oberhalb der Linie (x0,y0)-(x1,y1) zwischen x0 und x1 weiss machen (Augenlid)
+          void JarvisAugen::WegOberhalb(int x0, int y0, int x1, int y1) {
+              for (int x = x0; x <= x1; x++) {
+                  int grenze = y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+                  for (int y = 0; y < grenze; y++) Punkt(x, y, false);
+              }
+          }
+
+          void JarvisAugen::Zeichne(Gesicht g) {
+              const int mitten[2] = {LX, RX};
+              for (int i = 0; i < 2; i++) {
+                  int cx = mitten[i];
+                  bool links = (i == 0);
+                  switch (g) {
+                      case OFFEN:
+                          Ellipse(cx, MY, 26, 36, true);
+                          Ellipse(cx - 9, MY - 14, 7, 9, false);   // Glanzpunkt
+                          break;
+                      case ZU:
+                          Linie(cx - 26, MY, cx + 26, MY, 8);
+                          break;
+                      case SCHLAF:
+                          Ring(cx, MY - 6, 24, 20, 7, 2);          // geschlossen, Bogen nach unten
+                          break;
+                      case FROH:
+                          Ring(cx, MY + 12, 26, 28, 9, 1);         // ^ ^
+                          break;
+                      case TRAURIG:
+                          Ellipse(cx, MY + 6, 26, 32, true);
+                          // innen hoch, aussen tief
+                          if (links) WegOberhalb(cx - 30, MY - 2, cx + 30, MY - 34);
+                          else       WegOberhalb(cx - 30, MY - 34, cx + 30, MY - 2);
+                          break;
+                      case WUETEND:
+                          Ellipse(cx, MY + 6, 26, 32, true);
+                          // innen tief, aussen hoch
+                          if (links) WegOberhalb(cx - 30, MY - 34, cx + 30, MY - 2);
+                          else       WegOberhalb(cx - 30, MY - 2, cx + 30, MY - 34);
+                          break;
+                      case STAUNEN:
+                          Ring(cx, MY, 30, 40, 6, 0);
+                          Ellipse(cx, MY, 9, 11, true);
+                          break;
+                      case DENKEN:
+                          Ring(cx, MY, 26, 34, 6, 0);
+                          Ellipse(cx + 9, MY - 13, 10, 12, true);  // Blick nach oben rechts
+                          break;
+                      default:
+                          break;
+                  }
+              }
+              if (g == SCHLAF) {
+                  // kleines "z Z" oben rechts
+                  auto z = [this](int x, int y, int s) {
+                      Linie(x, y, x + s, y, 3);
+                      Linie(x + s, y, x, y + s, 3);
+                      Linie(x, y + s, x + s, y + s, 3);
+                  };
+                  z(208, 22, 10);
+                  z(224, 6, 14);
+              }
+          }
+
+          // ---------------- e-Paper ----------------
+
+          void JarvisAugen::Befehl(uint8_t b) {
+              gpio_set_level(dc_, 0);
+              spi_transaction_t t = {};
+              t.length = 8;
+              t.flags = SPI_TRANS_USE_TXDATA;
+              t.tx_data[0] = b;
+              spi_device_polling_transmit(spi_, &t);
+          }
+
+          void JarvisAugen::Daten(const uint8_t* d, size_t n) {
+              gpio_set_level(dc_, 1);
+              spi_transaction_t t = {};
+              if (n <= 4) {
+                  t.flags = SPI_TRANS_USE_TXDATA;
+                  memcpy(t.tx_data, d, n);
+              } else {
+                  t.tx_buffer = d;
+              }
+              t.length = 8 * n;
+              spi_device_polling_transmit(spi_, &t);
+          }
+
+          bool JarvisAugen::Warten(int max_ms) {
+              int64_t start = esp_timer_get_time() / 1000;
+              while (gpio_get_level(busy_) == 1) {
+                  if (esp_timer_get_time() / 1000 - start > max_ms) {
+                      kaputt_ = true;
+                      return false;
+                  }
+                  vTaskDelay(pdMS_TO_TICKS(5));
+              }
+              return true;
+          }
+
+          void JarvisAugen::Reset() {
+              gpio_set_level(rst_, 1);
+              vTaskDelay(pdMS_TO_TICKS(20));
+              gpio_set_level(rst_, 0);
+              vTaskDelay(pdMS_TO_TICKS(2));
+              gpio_set_level(rst_, 1);
+              vTaskDelay(pdMS_TO_TICKS(20));
+          }
+
+          void JarvisAugen::Fenster() {
+              Befehl(0x44); Daten1(0x00); Daten1((PANEL_B - 1) >> 3);
+              Befehl(0x45); Daten1(0x00); Daten1(0x00); Daten1((PANEL_H - 1) & 0xFF); Daten1((PANEL_H - 1) >> 8);
+              Befehl(0x4E); Daten1(0x00);
+              Befehl(0x4F); Daten1(0x00); Daten1(0x00);
+          }
+
+          void JarvisAugen::VollInit() {
+              Reset();
+              Warten(1000);
+              Befehl(0x12);                    // Software-Reset
+              Warten(1000);
+              Befehl(0x01); Daten1((PANEL_H - 1) & 0xFF); Daten1((PANEL_H - 1) >> 8); Daten1(0x00);
+              Befehl(0x11); Daten1(0x03);      // x und y aufsteigend
+              Fenster();
+              Befehl(0x3C); Daten1(0x05);      // Rand
+              Befehl(0x21); Daten1(0x00); Daten1(0x80);
+              Befehl(0x18); Daten1(0x80);      // interner Temperaturfuehler
+              Warten(1000);
+          }
+
+          void JarvisAugen::VollZeigen() {
+              Befehl(0x24); Daten(bild_, BILD);
+              Befehl(0x26); Daten(bild_, BILD); // Grundbild fuer schnelle Updates
+              Befehl(0x22); Daten1(0xF7);
+              Befehl(0x20);
+              Warten(5000);
+          }
+
+          void JarvisAugen::TeilZeigen() {
+              gpio_set_level(rst_, 0);
+              vTaskDelay(pdMS_TO_TICKS(1));
+              gpio_set_level(rst_, 1);
+              vTaskDelay(pdMS_TO_TICKS(2));
+              Befehl(0x3C); Daten1(0x80);
+              Befehl(0x01); Daten1((PANEL_H - 1) & 0xFF); Daten1((PANEL_H - 1) >> 8); Daten1(0x00);
+              Befehl(0x11); Daten1(0x03);
+              Fenster();
+              Befehl(0x24); Daten(bild_, BILD);
+              Befehl(0x22); Daten1(0xFF);
+              Befehl(0x20);
+              Warten(3000);
+          }
+
+          void JarvisAugen::Schlafen() {
+              Befehl(0x10); Daten1(0x01);       // Tiefschlaf, schont das Display
+              vTaskDelay(pdMS_TO_TICKS(10));
+          }
+          AUGEN_CC_ENDE
+          python3 - <<'PYEOF'
+          import re, sys
+          pfad = "main/boards/waveshare/esp32-s3-audio-board/esp32-s3-audio_board.cc"
+          t = open(pfad, encoding="utf-8").read()
+          def ersetze(alt, neu, regex=False):
+              global t
+              if regex:
+                  t2, n = re.subn(alt, neu, t, count=1, flags=re.S)
+              else:
+                  n = t.count(alt); t2 = t.replace(alt, neu, 1)
+              if n != 1:
+                  sys.exit("FEHLER: Stelle nicht gefunden: " + alt[:60])
+              t = t2
+          ersetze('#include "config.h"', '#include "config.h"\n#include "jarvis_augen.h"')
+          ersetze('LcdDisplay* display_;', 'Display* display_;')
+          ersetze(r'#ifdef LCD_TYPE_JD9853_SERIAL.*?#endif',
+                  'display_ = new JarvisAugen(SPI2_HOST, DISPLAY_CS_PIN, DISPLAY_DC_PIN, GPIO_NUM_6, GPIO_NUM_8);', regex=True)
+          open(pfad, "w", encoding="utf-8").write(t)
+          print("Board nutzt jetzt die Jarvis-Augen")
           PYEOF
 
       - name: Firmware bauen
