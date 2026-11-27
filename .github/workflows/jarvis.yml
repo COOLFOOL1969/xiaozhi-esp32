@@ -3,7 +3,7 @@
 #   - alles auf Deutsch
 #   - kurzer "Ich hoere zu"-Ton nach dem Weckwort
 #   - Server-Adresse fest eingebaut (Jarvis-PC, nichts nach China)
-#   - e-Paper-Augen (Waveshare 2.13" HAT V4) fuer den Knubbel-Roboter (27.11.)
+#   - e-Paper-Augen (Waveshare 2.13" HAT V4) fuer den Knubbel-Roboter (27.11., v2: Aufwecken korrigiert)
 # Startet automatisch, wenn im Zweig "jarvis" etwas gespeichert wird.
 name: Jarvis-Firmware
 
@@ -99,6 +99,7 @@ jobs:
               void VollInit();
               void VollZeigen();
               void TeilZeigen();
+              void Zeigen(bool voll);
               void Schlafen();
 
               spi_device_handle_t spi_ = nullptr;
@@ -108,6 +109,7 @@ jobs:
               int teil_zaehler_ = 0;
               int64_t letzte_aktiv_ms_ = 0;
               bool kaputt_ = false;
+              bool fehler_ = false;
           };
           AUGEN_H_ENDE
           cat > main/boards/waveshare/esp32-s3-audio-board/jarvis_augen.cc <<'AUGEN_CC_ENDE'
@@ -245,15 +247,9 @@ jobs:
                   if (g != aktuell) {
                       Leeren();
                       Zeichne(g);
-                      if ((g == SCHLAF && teil_zaehler_ >= 10) || teil_zaehler_ >= VOLL_NACH) {
-                          VollInit();
-                          VollZeigen();
-                          teil_zaehler_ = 0;
-                      } else {
-                          TeilZeigen();
-                          teil_zaehler_++;
-                      }
+                      Zeigen(g == SCHLAF && teil_zaehler_ >= 10);
                       Schlafen();
+                      ESP_LOGI(TAG, "Gesicht %d", (int)g);
                       aktuell = g;
                       blinzeln = jetzt + 3000 + esp_random() % 6000;
                       continue;
@@ -262,17 +258,28 @@ jobs:
                   if (aktuell == OFFEN && jetzt >= blinzeln) {
                       Leeren();
                       Zeichne(ZU);
-                      TeilZeigen();
+                      Zeigen(false);
                       Leeren();
                       Zeichne(OFFEN);
-                      TeilZeigen();
+                      Zeigen(false);
                       Schlafen();
-                      teil_zaehler_ += 2;
                       blinzeln = jetzt + 4000 + esp_random() % 6000;
                   }
               }
               ESP_LOGE(TAG, "Display antwortet nicht (BUSY) - Augen aus");
               vTaskDelete(nullptr);
+          }
+
+          void JarvisAugen::Zeigen(bool voll) {
+              if (voll || fehler_ || teil_zaehler_ >= VOLL_NACH) {
+                  fehler_ = false;
+                  VollInit();
+                  VollZeigen();
+                  teil_zaehler_ = 0;
+              } else {
+                  TeilZeigen();
+                  teil_zaehler_++;
+              }
           }
 
           // ---------------- Zeichnen ----------------
@@ -421,7 +428,8 @@ jobs:
               int64_t start = esp_timer_get_time() / 1000;
               while (gpio_get_level(busy_) == 1) {
                   if (esp_timer_get_time() / 1000 - start > max_ms) {
-                      kaputt_ = true;
+                      ESP_LOGW(TAG, "BUSY bleibt high (%d ms)", max_ms);
+                      fehler_ = true;
                       return false;
                   }
                   vTaskDelay(pdMS_TO_TICKS(5));
@@ -468,10 +476,8 @@ jobs:
           }
 
           void JarvisAugen::TeilZeigen() {
-              gpio_set_level(rst_, 0);
-              vTaskDelay(pdMS_TO_TICKS(1));
-              gpio_set_level(rst_, 1);
-              vTaskDelay(pdMS_TO_TICKS(2));
+              Reset();                          // weckt das Display aus dem Tiefschlaf
+              Warten(500);
               Befehl(0x3C); Daten1(0x80);
               Befehl(0x01); Daten1((PANEL_H - 1) & 0xFF); Daten1((PANEL_H - 1) >> 8); Daten1(0x00);
               Befehl(0x11); Daten1(0x03);
