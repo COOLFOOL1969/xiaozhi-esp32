@@ -3,7 +3,7 @@
 #   - alles auf Deutsch
 #   - kurzer "Ich hoere zu"-Ton nach dem Weckwort
 #   - Server-Adresse fest eingebaut (Jarvis-PC, nichts nach China)
-#   - e-Paper-Augen (Waveshare 2.13" HAT V4) fuer den Knubbel-Roboter (27.11., v2: Aufwecken korrigiert)
+#   - e-Paper-Augen (Waveshare 2.13" HAT V4) fuer den Knubbel-Roboter (27.11., v3: ohne Tiefschlaf)
 # Startet automatisch, wenn im Zweig "jarvis" etwas gespeichert wird.
 name: Jarvis-Firmware
 
@@ -234,7 +234,6 @@ jobs:
               Zeichne(aktuell);
               VollInit();
               VollZeigen();
-              Schlafen();
               ESP_LOGI(TAG, "Augen gestartet");
 
               int64_t blinzeln = jetzt + 4000 + esp_random() % 6000;
@@ -248,7 +247,6 @@ jobs:
                       Leeren();
                       Zeichne(g);
                       Zeigen(g == SCHLAF && teil_zaehler_ >= 10);
-                      Schlafen();
                       ESP_LOGI(TAG, "Gesicht %d", (int)g);
                       aktuell = g;
                       blinzeln = jetzt + 3000 + esp_random() % 6000;
@@ -262,7 +260,6 @@ jobs:
                       Leeren();
                       Zeichne(OFFEN);
                       Zeigen(false);
-                      Schlafen();
                       blinzeln = jetzt + 4000 + esp_random() % 6000;
                   }
               }
@@ -476,7 +473,7 @@ jobs:
           }
 
           void JarvisAugen::TeilZeigen() {
-              Reset();                          // weckt das Display aus dem Tiefschlaf
+              // Display bleibt wach (kein Tiefschlaf), daher kein Hardware-Reset noetig
               Warten(500);
               Befehl(0x3C); Daten1(0x80);
               Befehl(0x01); Daten1((PANEL_H - 1) & 0xFF); Daten1((PANEL_H - 1) >> 8); Daten1(0x00);
