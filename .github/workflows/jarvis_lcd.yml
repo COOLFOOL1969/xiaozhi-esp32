@@ -4,6 +4,702 @@
 #   - Knubbel-Augen auf dem LCD (02.12.2026, v2): schwarzer Hintergrund, oben WLAN/Uhrzeit,
 #     darunter linkes und rechtes Auge mit Brauen, Gefuehle in Farbe, blinzeln, umschauen.
 #     Treiber des Boards (JD9853) bleibt, nur die Anzeige ist eigen (knubbel_augen_lcd.cc).
+#   - Bild um 180 Grad gedreht: Flachbandkabel kommt unten aus dem Display (v3, 02.12.).
+# Startet automatisch, wenn DIESE Datei im Zweig "jarvis" gespeichert wird
+# (oder von Hand: Actions -> Jarvis-LCD-Firmware -> Run workflow).
+name: Jarvis-LCD-Firmware
+
+on:
+  push:
+    branches: [jarvis]
+    paths: ['.github/workflows/jarvis_lcd.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bauen:
+    runs-on: ubuntu-latest
+    container: espressif/idf:release-v6.1
+    steps:
+      - name: Quellcode holen
+        uses: actions/checkout@v4
+
+      - name: Einstellungen fuer Jarvis eintragen
+        shell: bash
+        run: |
+          python3 - <<'PYEOF'
+          import json
+          pfad = "main/boards/waveshare/esp32-s3-audio-board/config.json"
+          with open(pfad, encoding="utf-8") as f:
+              daten = json.load(f)
+          for build in daten["builds"]:
+              if build["name"] == "esp32-s3-audio-board":
+                  # Standard-Anzeige statt WeChat-Sprechblasen (fuer die Knubbel-Augen)
+                  build["sdkconfig_append"] = [z for z in build["sdkconfig_append"]
+                                               if "MESSAGE_STYLE" not in z]
+                  build["sdkconfig_append"] += [
+                      "CONFIG_USE_DEFAULT_MESSAGE_STYLE=y",
+                      'CONFIG_OTA_URL="http://192.168.178.6:8003/xiaozhi/ota/"',
+                      "CONFIG_SEND_WAKE_WORD_DATA=n",
+                      "CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS=n",
+                  ]
+          with open(pfad, "w", encoding="utf-8") as f:
+              json.dump(daten, f, indent=4, ensure_ascii=False)
+          print(open(pfad, encoding="utf-8").read())
+          PYEOF
+
+      - name: Knubbel-Augen (LCD) einbauen
+        shell: bash
+        run: |
+          cat > main/boards/waveshare/esp32-s3-audio-board/knubbel_augen_lcd.h <<'KNUBBEL_H_ENDE'
+          // Knubbel-Augen fuer das Farb-LCD (Waveshare 1.47" Touch LCD, JD9853, 320 x 172).
+          // Schwarzer Hintergrund, oben WLAN / Uhrzeit, darunter ein linkes und ein rechtes Auge
+          // mit Augenbrauen. Die Augen zeigen die Gefuehle, die die Bruecke schickt
+          // (happy, sad, angry, surprised, thinking, sleepy ...), blinzeln und schauen sich um.
+          // Links/rechts aus Sicht des Roboters.
+          #pragma once
+
+          #include "display/lcd_display.h"
+          #include <lvgl.h>
+
+          class KnubbelLcdDisplay : public SpiLcdDisplay {
+          public:
+              KnubbelLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
+                                int width, int height, int offset_x, int offset_y,
+                                bool mirror_x, bool mirror_y, bool swap_xy);
+
+              void SetupUI() override;
+              bool SetEmotion(const char* emotion) override;
+              void SetTheme(Theme* theme) override;
+              void SetHideSubtitle(bool hide) override;
+              void SetPreviewImage(std::unique_ptr<LvglImage> image) override;
+
+          private:
+              // Form eines Auges
+              enum Form { OFFEN, FROH, ZU };
+
+              // Wie ein Gefuehl aussieht
+              struct Stil {
+                  uint32_t farbe;      // Farbe von Ring, Pupillenrand und Brauen
+                  int braue_aussen;    // Hoehe der Braue (Abstand nach oben vom Augenmittelpunkt)
+                  int braue_mitte;
+                  int braue_innen;
+                  int pupille;         // Durchmesser der Pupille in Pixeln
+                  int blick_x;         // Blickrichtung
+                  int blick_y;
+                  Form form_links;
+                  Form form_rechts;
+                  int lid_prozent;     // wie weit das Oberlid geschlossen ist (0 = offen)
+                  bool traene;         // Traene unter dem linken Auge
+                  bool zz;             // "Z z" beim Schlafen
+                  bool lebendig;       // blinzeln und umschauen erlaubt
+                  int braue_rechts_extra;  // rechte Braue hoeher (nachdenklich)
+              };
+
+              struct Auge {
+                  lv_obj_t* ring = nullptr;
+                  lv_obj_t* pupille = nullptr;
+                  lv_obj_t* glanz1 = nullptr;
+                  lv_obj_t* glanz2 = nullptr;
+                  lv_obj_t* lid = nullptr;
+                  lv_obj_t* bogen = nullptr;
+                  lv_obj_t* braue = nullptr;
+                  static const int BRAUE_PUNKTE = 9;  // Punkte fuer eine runde Braue
+                  lv_point_precise_t braue_punkte[BRAUE_PUNKTE];
+                  int cx = 0;
+                  int cy = 0;
+                  int richtung = 1;  // +1 linkes Auge (innen = rechts im Bild), -1 rechtes Auge
+              };
+
+              Auge auge_[2];
+              lv_obj_t* traene_ = nullptr;
+              lv_obj_t* zz_label_ = nullptr;
+              lv_timer_t* blinzel_timer_ = nullptr;
+              lv_timer_t* blick_timer_ = nullptr;
+
+              int d_ = 100;          // Durchmesser eines Auges
+              int ring_breite_ = 9;  // Dicke des Rings
+              int lid_ruhe_ = 0;     // Lid-Hoehe in Ruhe (Pixel)
+              int blick_x_ = 0;
+              int blick_y_ = 0;
+              Stil stil_{};
+              bool blinzelt_ = false;
+
+              void ErstelleAuge(Auge& a, lv_obj_t* screen, int cx, int cy, int richtung);
+              void ZeigeStil(const Stil& s);
+              static Stil StilFuer(const char* emotion);
+              void SetzeBlick(int x, int y, bool animiert);
+              void StarteBlinzeln();
+              void MachSchwarz();
+
+              static void BlinzelTimerCb(lv_timer_t* t);
+              static void BlickTimerCb(lv_timer_t* t);
+              static void LidZuFertigCb(lv_anim_t* a);
+              static void HoeheCb(void* obj, int32_t v);
+              static void XCb(void* obj, int32_t v);
+              static void YCb(void* obj, int32_t v);
+          };
+          KNUBBEL_H_ENDE
+          cat > main/boards/waveshare/esp32-s3-audio-board/knubbel_augen_lcd.cc <<'KNUBBEL_CC_ENDE'
+          // Knubbel-Augen fuer das Farb-LCD - siehe knubbel_augen_lcd.h
+          #include "knubbel_augen_lcd.h"
+          #include "lvgl_theme.h"
+
+          #include <esp_log.h>
+          #include <esp_random.h>
+          #include <cstring>
+
+          #define TAG "KnubbelAugen"
+
+          // ----- Farben (zum Anpassen) -----
+          #define FARBE_NORMAL     0xFFFFFF   // weiss wie auf der Vorlage (Tuerkis waere 0x40E0D0)
+          #define FARBE_FROH       0xFFD54A   // warmes Gelb
+          #define FARBE_LIEB       0xFF6FB5   // Rosa
+          #define FARBE_TRAURIG    0x4FA3FF   // Blau
+          #define FARBE_WUETEND    0xFF3B30   // Rot
+          #define FARBE_STAUNEN    0xFFFFFF   // weiss, kleine Pupillen
+          #define FARBE_DENKEN     0x40E0D0   // Tuerkis
+          #define FARBE_MUEDE      0x8090A0   // Grau
+          #define FARBE_TRAENE     0x4FA3FF
+
+          // Hilfsfunktion: Objekt ohne Standard-Stil (kein Rahmen, kein Schatten, nicht klickbar)
+          static lv_obj_t* LeeresObjekt(lv_obj_t* parent) {
+              lv_obj_t* o = lv_obj_create(parent);
+              lv_obj_remove_style_all(o);
+              lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+              lv_obj_remove_flag(o, LV_OBJ_FLAG_CLICKABLE);
+              return o;
+          }
+
+          KnubbelLcdDisplay::KnubbelLcdDisplay(esp_lcd_panel_io_handle_t panel_io,
+                                               esp_lcd_panel_handle_t panel, int width, int height,
+                                               int offset_x, int offset_y, bool mirror_x, bool mirror_y,
+                                               bool swap_xy)
+              : SpiLcdDisplay(panel_io, panel, width, height, offset_x, offset_y, mirror_x, mirror_y,
+                              swap_xy) {
+              // Immer das dunkle Thema: schwarzer Hintergrund, weisse Schrift
+              auto dunkel = LvglThemeManager::GetInstance().GetTheme("dark");
+              if (dunkel != nullptr) {
+                  current_theme_ = dunkel;
+              }
+          }
+
+          void KnubbelLcdDisplay::SetTheme(Theme* theme) {
+              // Egal was eingestellt wird: der Knubbel bleibt dunkel
+              (void)theme;
+              auto dunkel = LvglThemeManager::GetInstance().GetTheme("dark");
+              LcdDisplay::SetTheme(dunkel != nullptr ? dunkel : theme);
+              MachSchwarz();
+          }
+
+          void KnubbelLcdDisplay::SetHideSubtitle(bool hide) {
+              // Keine Untertitel - sie wuerden die Augen verdecken
+              (void)hide;
+              LcdDisplay::SetHideSubtitle(true);
+          }
+
+          void KnubbelLcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
+              LcdDisplay::SetPreviewImage(std::move(image));
+              DisplayLockGuard lock(this);
+              if (emoji_box_ != nullptr) {
+                  lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+              }
+          }
+
+          void KnubbelLcdDisplay::MachSchwarz() {
+              DisplayLockGuard lock(this);
+              lv_obj_t* screen = lv_screen_active();
+              lv_obj_set_style_bg_color(screen, lv_color_black(), 0);
+              if (container_ != nullptr) {
+                  lv_obj_set_style_bg_image_src(container_, nullptr, 0);
+                  lv_obj_set_style_bg_color(container_, lv_color_black(), 0);
+              }
+              if (top_bar_ != nullptr) {
+                  lv_obj_set_style_bg_color(top_bar_, lv_color_black(), 0);
+                  lv_obj_set_style_bg_opa(top_bar_, LV_OPA_COVER, 0);
+              }
+              if (emoji_box_ != nullptr) {
+                  lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+              }
+          }
+
+          void KnubbelLcdDisplay::SetupUI() {
+              if (setup_ui_called_) {
+                  return;
+              }
+              // Erst die normale Oberflaeche (Statusleiste mit WLAN, Uhrzeit, Akku)
+              LcdDisplay::SetupUI();
+              LcdDisplay::SetHideSubtitle(true);
+              MachSchwarz();
+
+              DisplayLockGuard lock(this);
+              lv_obj_t* screen = lv_screen_active();
+
+              // Groesse der Augen an das Display anpassen
+              d_ = height_ * 58 / 100;            // 172 -> 99
+              if (d_ > width_ * 32 / 100) {
+                  d_ = width_ * 32 / 100;
+              }
+              ring_breite_ = d_ / 11;
+              if (ring_breite_ < 4) ring_breite_ = 4;
+
+              int abstand = width_ * 245 / 1000;  // 320 -> 78
+              int cy = height_ * 63 / 100;        // 172 -> 108
+
+              // Die Augen liegen hinter der Statusleiste, damit WLAN/Uhrzeit immer lesbar bleiben
+              ErstelleAuge(auge_[0], screen, width_ / 2 - abstand, cy, +1);
+              ErstelleAuge(auge_[1], screen, width_ / 2 + abstand, cy, -1);
+
+              // Traene (unter dem linken Auge, aussen)
+              traene_ = LeeresObjekt(screen);
+              lv_obj_set_size(traene_, d_ / 8, d_ / 6);
+              lv_obj_set_style_radius(traene_, LV_RADIUS_CIRCLE, 0);
+              lv_obj_set_style_bg_color(traene_, lv_color_hex(FARBE_TRAENE), 0);
+              lv_obj_set_style_bg_opa(traene_, LV_OPA_COVER, 0);
+              lv_obj_add_flag(traene_, LV_OBJ_FLAG_HIDDEN);
+
+              // "Z z" beim Schlafen
+              zz_label_ = lv_label_create(screen);
+              lv_label_set_text(zz_label_, "Z z");
+              lv_obj_set_style_text_color(zz_label_, lv_color_hex(FARBE_MUEDE), 0);
+              lv_obj_align(zz_label_, LV_ALIGN_TOP_RIGHT, -10, height_ * 22 / 100);
+              lv_obj_add_flag(zz_label_, LV_OBJ_FLAG_HIDDEN);
+
+              // Statusleiste nach vorne holen (liegt ueber den Augenbrauen)
+              if (top_bar_ != nullptr) lv_obj_move_to_index(top_bar_, -1);
+              if (status_bar_ != nullptr) lv_obj_move_to_index(status_bar_, -1);
+              if (low_battery_popup_ != nullptr) lv_obj_move_to_index(low_battery_popup_, -1);
+
+              // Lebendig: blinzeln und umschauen
+              blinzel_timer_ = lv_timer_create(BlinzelTimerCb, 3000, this);
+              blick_timer_ = lv_timer_create(BlickTimerCb, 5000, this);
+
+              stil_ = StilFuer("neutral");
+              ZeigeStil(stil_);
+              ESP_LOGI(TAG, "Knubbel-Augen bereit (%dx%d, Auge %d px)", width_, height_, d_);
+          }
+
+          void KnubbelLcdDisplay::ErstelleAuge(Auge& a, lv_obj_t* screen, int cx, int cy, int richtung) {
+              a.cx = cx;
+              a.cy = cy;
+              a.richtung = richtung;
+
+              // Ring: schwarzer Kreis mit dickem farbigem Rand
+              a.ring = LeeresObjekt(screen);
+              lv_obj_set_size(a.ring, d_, d_);
+              lv_obj_set_pos(a.ring, cx - d_ / 2, cy - d_ / 2);
+              lv_obj_set_style_radius(a.ring, LV_RADIUS_CIRCLE, 0);
+              lv_obj_set_style_bg_color(a.ring, lv_color_black(), 0);
+              lv_obj_set_style_bg_opa(a.ring, LV_OPA_COVER, 0);
+              lv_obj_set_style_border_width(a.ring, ring_breite_, 0);
+              lv_obj_set_style_border_opa(a.ring, LV_OPA_COVER, 0);
+
+              // Pupille: schwarz mit duennem Rand
+              a.pupille = LeeresObjekt(a.ring);
+              lv_obj_set_style_radius(a.pupille, LV_RADIUS_CIRCLE, 0);
+              lv_obj_set_style_bg_color(a.pupille, lv_color_black(), 0);
+              lv_obj_set_style_bg_opa(a.pupille, LV_OPA_COVER, 0);
+              lv_obj_set_style_border_width(a.pupille, 3, 0);
+              lv_obj_set_style_border_opa(a.pupille, LV_OPA_COVER, 0);
+
+              // Zwei Glanzpunkte
+              a.glanz1 = LeeresObjekt(a.pupille);
+              lv_obj_set_style_radius(a.glanz1, LV_RADIUS_CIRCLE, 0);
+              lv_obj_set_style_bg_opa(a.glanz1, LV_OPA_COVER, 0);
+              a.glanz2 = LeeresObjekt(a.pupille);
+              lv_obj_set_style_radius(a.glanz2, LV_RADIUS_CIRCLE, 0);
+              lv_obj_set_style_bg_opa(a.glanz2, LV_OPA_COVER, 0);
+
+              // Bogen fuer froehliche (^) und geschlossene Augen
+              a.bogen = lv_arc_create(screen);
+              lv_obj_remove_style(a.bogen, nullptr, LV_PART_KNOB);
+              lv_obj_remove_flag(a.bogen, LV_OBJ_FLAG_CLICKABLE);
+              lv_obj_set_style_bg_opa(a.bogen, LV_OPA_TRANSP, 0);
+              lv_obj_set_style_pad_all(a.bogen, 0, 0);
+              lv_obj_set_style_arc_opa(a.bogen, LV_OPA_TRANSP, LV_PART_INDICATOR);
+              lv_obj_set_style_arc_rounded(a.bogen, true, LV_PART_MAIN);
+              lv_obj_set_size(a.bogen, d_ * 8 / 10, d_ * 8 / 10);
+              lv_obj_set_pos(a.bogen, cx - d_ * 4 / 10, cy - d_ * 4 / 10);
+              lv_obj_add_flag(a.bogen, LV_OBJ_FLAG_HIDDEN);
+
+              // Oberlid (schwarz, faehrt von oben ueber das Auge)
+              a.lid = LeeresObjekt(screen);
+              lv_obj_set_pos(a.lid, cx - d_ / 2 - 2, cy - d_ / 2 - 2);
+              lv_obj_set_size(a.lid, d_ + 4, 0);
+              lv_obj_set_style_bg_color(a.lid, lv_color_black(), 0);
+              lv_obj_set_style_bg_opa(a.lid, LV_OPA_COVER, 0);
+
+              // Augenbraue
+              a.braue = lv_line_create(screen);
+              lv_obj_set_pos(a.braue, 0, 0);
+              lv_obj_set_style_line_width(a.braue, ring_breite_, 0);
+              lv_obj_set_style_line_rounded(a.braue, true, 0);
+              for (int i = 0; i < Auge::BRAUE_PUNKTE; i++) {
+                  a.braue_punkte[i].x = cx;
+                  a.braue_punkte[i].y = cy;
+              }
+              lv_line_set_points(a.braue, a.braue_punkte, Auge::BRAUE_PUNKTE);
+          }
+
+          KnubbelLcdDisplay::Stil KnubbelLcdDisplay::StilFuer(const char* e) {
+              // Grundform: neutral
+              Stil s;
+              s.farbe = FARBE_NORMAL;
+              s.braue_aussen = 58; s.braue_mitte = 64; s.braue_innen = 58;
+              s.pupille = 56;
+              s.blick_x = 0; s.blick_y = 0;
+              s.form_links = OFFEN; s.form_rechts = OFFEN;
+              s.lid_prozent = 0;
+              s.traene = false; s.zz = false; s.lebendig = true;
+              s.braue_rechts_extra = 0;
+              if (e == nullptr) return s;
+
+              auto ist = [e](const char* name) { return strcmp(e, name) == 0; };
+
+              if (ist("happy") || ist("laughing") || ist("funny") || ist("delicious") || ist("silly")) {
+                  s.farbe = FARBE_FROH;
+                  s.form_links = FROH; s.form_rechts = FROH;
+                  s.braue_aussen = 60; s.braue_mitte = 70; s.braue_innen = 60;
+                  s.lebendig = false;
+              } else if (ist("loving") || ist("kissy")) {
+                  s.farbe = FARBE_LIEB;
+                  s.form_links = FROH; s.form_rechts = FROH;
+                  s.braue_aussen = 60; s.braue_mitte = 70; s.braue_innen = 60;
+                  s.lebendig = false;
+              } else if (ist("embarrassed")) {
+                  s.farbe = FARBE_LIEB;
+                  s.blick_y = 10; s.blick_x = -8;
+                  s.lid_prozent = 25;
+                  s.braue_aussen = 54; s.braue_mitte = 60; s.braue_innen = 64;
+              } else if (ist("sad") || ist("crying")) {
+                  s.farbe = FARBE_TRAURIG;
+                  s.braue_aussen = 50; s.braue_mitte = 58; s.braue_innen = 66;  // innen hoch
+                  s.blick_y = 10;
+                  s.lid_prozent = 20;
+                  s.traene = true;
+                  s.lebendig = false;
+              } else if (ist("angry")) {
+                  s.farbe = FARBE_WUETEND;
+                  s.braue_aussen = 66; s.braue_mitte = 60; s.braue_innen = 46;  // innen tief
+                  s.pupille = 44;
+                  s.lid_prozent = 15;
+                  s.lebendig = false;
+              } else if (ist("surprised") || ist("shocked")) {
+                  s.farbe = FARBE_STAUNEN;
+                  s.braue_aussen = 68; s.braue_mitte = 74; s.braue_innen = 68;
+                  s.pupille = 34;
+                  s.lebendig = false;
+              } else if (ist("thinking") || ist("confused")) {
+                  s.farbe = FARBE_DENKEN;
+                  s.blick_x = -10; s.blick_y = -10;   // nach oben schauen
+                  s.braue_rechts_extra = 10;
+                  s.lebendig = false;
+              } else if (ist("sleepy")) {
+                  s.farbe = FARBE_MUEDE;
+                  s.form_links = ZU; s.form_rechts = ZU;
+                  s.braue_aussen = 54; s.braue_mitte = 56; s.braue_innen = 54;
+                  s.zz = true;
+                  s.lebendig = false;
+              } else if (ist("winking")) {
+                  s.form_rechts = FROH;
+                  s.farbe = FARBE_FROH;
+                  s.lebendig = false;
+              } else if (ist("cool") || ist("relaxed")) {
+                  s.farbe = FARBE_DENKEN;
+                  s.lid_prozent = 40;
+              } else if (ist("confident")) {
+                  s.lid_prozent = 25;
+              }
+              return s;
+          }
+
+          void KnubbelLcdDisplay::ZeigeStil(const Stil& s) {
+              // Muss mit gesperrtem Display aufgerufen werden
+              lv_color_t farbe = lv_color_hex(s.farbe);
+              int pupille = s.pupille * d_ / 100;
+              int glanz1 = pupille / 4;
+              int glanz2 = pupille / 7;
+              if (glanz2 < 3) glanz2 = 3;
+
+              for (int i = 0; i < 2; i++) {
+                  Auge& a = auge_[i];
+                  if (a.ring == nullptr) return;
+                  Form form = (i == 0) ? s.form_links : s.form_rechts;
+
+                  // Ring und Pupille
+                  lv_obj_set_style_border_color(a.ring, farbe, 0);
+                  lv_obj_set_size(a.pupille, pupille, pupille);
+                  lv_obj_set_style_border_color(a.pupille, farbe, 0);
+                  lv_obj_set_size(a.glanz1, glanz1, glanz1);
+                  lv_obj_set_style_bg_color(a.glanz1, farbe, 0);
+                  lv_obj_align(a.glanz1, LV_ALIGN_CENTER, -pupille / 10, -pupille / 5);
+                  lv_obj_set_size(a.glanz2, glanz2, glanz2);
+                  lv_obj_set_style_bg_color(a.glanz2, farbe, 0);
+                  lv_obj_align(a.glanz2, LV_ALIGN_CENTER, pupille / 5, -pupille / 12);
+
+                  // Form: offen, froh (^) oder zu
+                  if (form == OFFEN) {
+                      lv_obj_remove_flag(a.ring, LV_OBJ_FLAG_HIDDEN);
+                      lv_obj_add_flag(a.bogen, LV_OBJ_FLAG_HIDDEN);
+                  } else {
+                      lv_obj_add_flag(a.ring, LV_OBJ_FLAG_HIDDEN);
+                      lv_obj_remove_flag(a.bogen, LV_OBJ_FLAG_HIDDEN);
+                      lv_obj_set_style_arc_color(a.bogen, farbe, LV_PART_MAIN);
+                      if (form == FROH) {
+                          // Bogen oben: ^  (etwas tiefer, damit er mitten im Auge sitzt)
+                          lv_obj_set_pos(a.bogen, a.cx - d_ * 4 / 10, a.cy - d_ * 4 / 10 + d_ * 18 / 100);
+                          lv_obj_set_style_arc_width(a.bogen, ring_breite_ + 3, LV_PART_MAIN);
+                          lv_arc_set_bg_angles(a.bogen, 200, 340);
+                      } else {
+                          // Bogen unten: geschlossenes Auge (etwas hoeher)
+                          lv_obj_set_pos(a.bogen, a.cx - d_ * 4 / 10, a.cy - d_ * 4 / 10 - d_ * 22 / 100);
+                          lv_obj_set_style_arc_width(a.bogen, ring_breite_, LV_PART_MAIN);
+                          lv_arc_set_bg_angles(a.bogen, 20, 160);
+                      }
+                  }
+
+                  // Augenbraue (aussen / Mitte / innen; innen = zur Mitte des Gesichts)
+                  int halb = d_ * 38 / 100;
+                  int extra = (i == 1) ? s.braue_rechts_extra : 0;
+                  int faktor = d_;  // Hoehen sind fuer ein 100-px-Auge angegeben
+                  // Drei Stuetzpunkte: aussen, Mitte, innen
+                  int x0 = a.cx - a.richtung * halb;
+                  int y0 = a.cy - (s.braue_aussen + extra) * faktor / 100;
+                  int xm = a.cx;
+                  int ym = a.cy - (s.braue_mitte + extra) * faktor / 100;
+                  int x2 = a.cx + a.richtung * halb;
+                  int y2 = a.cy - (s.braue_innen + extra) * faktor / 100;
+                  // Runder Bogen durch die drei Punkte (quadratische Kurve)
+                  int kx = 2 * xm - (x0 + x2) / 2;
+                  int ky = 2 * ym - (y0 + y2) / 2;
+                  const int n = Auge::BRAUE_PUNKTE - 1;
+                  for (int k = 0; k <= n; k++) {
+                      // t = k/n, Rechnung in ganzen Zahlen
+                      int u = n - k;
+                      a.braue_punkte[k].x = (u * u * x0 + 2 * u * k * kx + k * k * x2) / (n * n);
+                      a.braue_punkte[k].y = (u * u * y0 + 2 * u * k * ky + k * k * y2) / (n * n);
+                  }
+                  lv_line_set_points(a.braue, a.braue_punkte, Auge::BRAUE_PUNKTE);
+                  lv_obj_set_style_line_color(a.braue, farbe, 0);
+              }
+
+              // Lid in Ruhe
+              lid_ruhe_ = (d_ + 4) * s.lid_prozent / 100;
+              if (!blinzelt_) {
+                  for (int i = 0; i < 2; i++) {
+                      lv_anim_delete(auge_[i].lid, HoeheCb);
+                      lv_obj_set_height(auge_[i].lid, lid_ruhe_);
+                  }
+              }
+
+              // Blick
+              SetzeBlick(s.blick_x * d_ / 100, s.blick_y * d_ / 100, true);
+
+              // Traene
+              if (s.traene) {
+                  int tx = auge_[0].cx - d_ * 52 / 100;
+                  int ty = auge_[0].cy + d_ * 30 / 100;
+                  lv_obj_set_pos(traene_, tx, ty);
+                  lv_obj_remove_flag(traene_, LV_OBJ_FLAG_HIDDEN);
+                  lv_anim_t an;
+                  lv_anim_init(&an);
+                  lv_anim_set_var(&an, traene_);
+                  lv_anim_set_exec_cb(&an, YCb);
+                  lv_anim_set_values(&an, ty, height_ - d_ / 6);
+                  lv_anim_set_duration(&an, 1200);
+                  lv_anim_set_repeat_count(&an, LV_ANIM_REPEAT_INFINITE);
+                  lv_anim_set_repeat_delay(&an, 400);
+                  lv_anim_delete(traene_, YCb);
+                  lv_anim_start(&an);
+              } else {
+                  lv_anim_delete(traene_, YCb);
+                  lv_obj_add_flag(traene_, LV_OBJ_FLAG_HIDDEN);
+              }
+
+              // Z z
+              if (s.zz) {
+                  lv_obj_remove_flag(zz_label_, LV_OBJ_FLAG_HIDDEN);
+              } else {
+                  lv_obj_add_flag(zz_label_, LV_OBJ_FLAG_HIDDEN);
+              }
+          }
+
+          void KnubbelLcdDisplay::SetzeBlick(int x, int y, bool animiert) {
+              // Pupillen nicht ueber den Ring hinaus schieben
+              int grenze = d_ * 12 / 100;
+              if (x > grenze) x = grenze;
+              if (x < -grenze) x = -grenze;
+              if (y > grenze) y = grenze;
+              if (y < -grenze) y = -grenze;
+
+              for (int i = 0; i < 2; i++) {
+                  lv_obj_t* p = auge_[i].pupille;
+                  if (p == nullptr) return;
+                  lv_anim_delete(p, XCb);
+                  lv_anim_delete(p, YCb);
+                  lv_obj_align(p, LV_ALIGN_CENTER, blick_x_, blick_y_);
+                  if (!animiert) {
+                      lv_obj_align(p, LV_ALIGN_CENTER, x, y);
+                      continue;
+                  }
+                  lv_anim_t ax;
+                  lv_anim_init(&ax);
+                  lv_anim_set_var(&ax, p);
+                  lv_anim_set_exec_cb(&ax, XCb);
+                  lv_anim_set_values(&ax, blick_x_, x);
+                  lv_anim_set_duration(&ax, 220);
+                  lv_anim_set_path_cb(&ax, lv_anim_path_ease_in_out);
+                  lv_anim_start(&ax);
+
+                  lv_anim_t ay;
+                  lv_anim_init(&ay);
+                  lv_anim_set_var(&ay, p);
+                  lv_anim_set_exec_cb(&ay, YCb);
+                  lv_anim_set_values(&ay, blick_y_, y);
+                  lv_anim_set_duration(&ay, 220);
+                  lv_anim_set_path_cb(&ay, lv_anim_path_ease_in_out);
+                  lv_anim_start(&ay);
+              }
+              blick_x_ = x;
+              blick_y_ = y;
+          }
+
+          void KnubbelLcdDisplay::StarteBlinzeln() {
+              if (blinzelt_) return;
+              blinzelt_ = true;
+              for (int i = 0; i < 2; i++) {
+                  lv_anim_t a;
+                  lv_anim_init(&a);
+                  lv_anim_set_var(&a, auge_[i].lid);
+                  lv_anim_set_exec_cb(&a, HoeheCb);
+                  lv_anim_set_values(&a, lid_ruhe_, d_ + 4);
+                  lv_anim_set_duration(&a, 90);
+                  if (i == 0) {
+                      // Nur ein Auge meldet "zu" - dann oeffnen beide wieder
+                      lv_anim_set_user_data(&a, this);
+                      lv_anim_set_completed_cb(&a, LidZuFertigCb);
+                  }
+                  lv_anim_start(&a);
+              }
+          }
+
+          void KnubbelLcdDisplay::LidZuFertigCb(lv_anim_t* a) {
+              auto self = static_cast<KnubbelLcdDisplay*>(lv_anim_get_user_data(a));
+              if (self == nullptr) return;
+              for (int i = 0; i < 2; i++) {
+                  lv_anim_t b;
+                  lv_anim_init(&b);
+                  lv_anim_set_var(&b, self->auge_[i].lid);
+                  lv_anim_set_exec_cb(&b, HoeheCb);
+                  lv_anim_set_values(&b, self->d_ + 4, self->lid_ruhe_);
+                  lv_anim_set_duration(&b, 110);
+                  lv_anim_set_delay(&b, 40);
+                  lv_anim_start(&b);
+              }
+              self->blinzelt_ = false;
+          }
+
+          void KnubbelLcdDisplay::BlinzelTimerCb(lv_timer_t* t) {
+              auto self = static_cast<KnubbelLcdDisplay*>(lv_timer_get_user_data(t));
+              // Blinzeln nur, wenn beide Augen offen sind (nicht beim Lachen oder Schlafen)
+              if (self->stil_.form_links == OFFEN && self->stil_.form_rechts == OFFEN) {
+                  self->StarteBlinzeln();
+              }
+              // naechstes Blinzeln nach 2,5 bis 6,5 Sekunden
+              lv_timer_set_period(t, 2500 + esp_random() % 4000);
+          }
+
+          void KnubbelLcdDisplay::BlickTimerCb(lv_timer_t* t) {
+              auto self = static_cast<KnubbelLcdDisplay*>(lv_timer_get_user_data(t));
+              if (self->stil_.lebendig) {
+                  // meistens geradeaus, manchmal zur Seite oder nach oben/unten
+                  int wahl = esp_random() % 6;
+                  int g = self->d_ * 10 / 100;
+                  int x = 0, y = 0;
+                  switch (wahl) {
+                      case 0: x = -g; break;
+                      case 1: x = g; break;
+                      case 2: x = -g; y = -g / 2; break;
+                      case 3: x = g; y = g / 2; break;
+                      default: break;  // geradeaus
+                  }
+                  self->SetzeBlick(x, y, true);
+              }
+              lv_timer_set_period(t, 3000 + esp_random() % 5000);
+          }
+
+          void KnubbelLcdDisplay::HoeheCb(void* obj, int32_t v) {
+              lv_obj_set_height(static_cast<lv_obj_t*>(obj), v);
+          }
+
+          void KnubbelLcdDisplay::XCb(void* obj, int32_t v) {
+              lv_obj_set_x(static_cast<lv_obj_t*>(obj), v);
+          }
+
+          void KnubbelLcdDisplay::YCb(void* obj, int32_t v) {
+              lv_obj_set_y(static_cast<lv_obj_t*>(obj), v);
+          }
+
+          bool KnubbelLcdDisplay::SetEmotion(const char* emotion) {
+              if (!setup_ui_called_ || auge_[0].ring == nullptr) {
+                  return false;
+              }
+              DisplayLockGuard lock(this);
+              ESP_LOGI(TAG, "Gefuehl: %s", emotion ? emotion : "(leer)");
+              stil_ = StilFuer(emotion);
+              ZeigeStil(stil_);
+              return true;
+          }
+          KNUBBEL_CC_ENDE
+          python3 - <<'PYEOF'
+          import sys
+          pfad = "main/boards/waveshare/esp32-s3-audio-board/esp32-s3-audio_board.cc"
+          t = open(pfad, encoding="utf-8").read()
+          if t.count('#include "config.h"') != 1:
+              sys.exit("FEHLER: include config.h nicht gefunden")
+          t = t.replace('#include "config.h"', '#include "config.h"\n#include "knubbel_augen_lcd.h"', 1)
+          start = t.find("void InitializeJd9853Display")
+          stelle = t.find("new SpiLcdDisplay(", start)
+          if start < 0 or stelle < 0:
+              sys.exit("FEHLER: JD9853-Anzeige nicht gefunden")
+          t = t[:stelle] + "new KnubbelLcdDisplay(" + t[stelle + len("new SpiLcdDisplay("):]
+          open(pfad, "w", encoding="utf-8").write(t)
+          print("Board nutzt jetzt die Knubbel-Augen (LCD)")
+          # Bild um 180 Grad drehen: Kabel kommt dann unten aus dem Display (Jean 02.12.)
+          # (beide Spiegel umschalten; der Versatz von 34 Pixeln ist auf beiden Seiten gleich)
+          cfg = "main/boards/waveshare/esp32-s3-audio-board/config.h"
+          c = open(cfg, encoding="utf-8").read()
+          a = c.find("#ifdef CONFIG_AUDIO_BOARD_LCD_JD9853")
+          e = c.find("#endif", a)
+          block = c[a:e]
+          if "#define DISPLAY_MIRROR_X false" not in block or "#define DISPLAY_MIRROR_Y true" not in block:
+              sys.exit("FEHLER: Spiegel-Einstellungen fuer JD9853 nicht gefunden")
+          block = block.replace("#define DISPLAY_MIRROR_X false", "#define DISPLAY_MIRROR_X true")
+          block = block.replace("#define DISPLAY_MIRROR_Y true", "#define DISPLAY_MIRROR_Y false")
+          open(cfg, "w", encoding="utf-8").write(c[:a] + block + c[e:])
+          print("Display um 180 Grad gedreht")
+          PYEOF
+
+      - name: Firmware bauen
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          . "$IDF_PATH/export.sh"
+          python scripts/build.py waveshare/esp32-s3-audio-board --name esp32-s3-audio-board --language de-DE --wake-word wn9_jarvis_tts
+
+      - name: Firmware zum Herunterladen bereitstellen
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-lcd-firmware
+          path: build/merged-binary.bin
+# Baut die XiaoZhi-Firmware fuer Jeans Speaker MIT FARB-LCD (Waveshare 1.47" Touch LCD, JD9853):
+#   - Weckwort "Jarvis" statt "Ni hao Xiaozhi", alles auf Deutsch
+#   - Server-Adresse fest eingebaut (Jarvis-PC, nichts nach China)
+#   - Knubbel-Augen auf dem LCD (02.12.2026, v2): schwarzer Hintergrund, oben WLAN/Uhrzeit,
+#     darunter linkes und rechtes Auge mit Brauen, Gefuehle in Farbe, blinzeln, umschauen.
+#     Treiber des Boards (JD9853) bleibt, nur die Anzeige ist eigen (knubbel_augen_lcd.cc).
 # Startet automatisch, wenn DIESE Datei im Zweig "jarvis" gespeichert wird
 # (oder von Hand: Actions -> Jarvis-LCD-Firmware -> Run workflow).
 name: Jarvis-LCD-Firmware
