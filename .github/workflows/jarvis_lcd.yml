@@ -5,6 +5,7 @@
 #     darunter linkes und rechtes Auge mit Brauen, Gefuehle in Farbe, blinzeln, umschauen.
 #     Treiber des Boards (JD9853) bleibt, nur die Anzeige ist eigen (knubbel_augen_lcd.cc).
 #   - Bild um 180 Grad gedreht: Flachbandkabel kommt unten aus dem Display (v3, 02.12.).
+#   - Knoepfe: K1 lauter, K3 leiser (halten = weiter), K2 zuhoeren (v4, 02.12.).
 # Startet automatisch, wenn DIESE Datei im Zweig "jarvis" gespeichert wird
 # (oder von Hand: Actions -> Jarvis-LCD-Firmware -> Run workflow).
 name: Jarvis-LCD-Firmware
@@ -665,6 +666,57 @@ jobs:
           if start < 0 or stelle < 0:
               sys.exit("FEHLER: JD9853-Anzeige nicht gefunden")
           t = t[:stelle] + "new KnubbelLcdDisplay(" + t[stelle + len("new SpiLcdDisplay("):]
+          # Knoepfe K1 (+), K2 (Set), K3 (-) einbauen - sie haengen am TCA9555 (EXIO9/10/11, gedrueckt = 0)
+          knoepfe = """
+              // ----- Knubbel: Knoepfe K1 (+) / K2 (Set) / K3 (-) ueber den TCA9555 -----
+              void LautstaerkeAendern(int schritt) {
+                  auto* codec = GetAudioCodec();
+                  int v = codec->output_volume() + schritt;
+                  if (v > 100) v = 100;
+                  if (v < 0) v = 0;
+                  codec->SetOutputVolume(v);
+                  GetDisplay()->ShowNotification(std::string(Lang::Strings::VOLUME) + std::to_string(v) + "%");
+              }
+              static void KnoepfeTask(void* arg) {
+                  auto* self = static_cast<CustomBoard*>(arg);
+                  const uint32_t K1 = IO_EXPANDER_PIN_NUM_9, K2 = IO_EXPANDER_PIN_NUM_10, K3 = IO_EXPANDER_PIN_NUM_11;
+                  const uint32_t maske = K1 | K2 | K3;
+                  uint32_t vorher = 0;
+                  int gehalten = 0;
+                  while (true) {
+                      uint32_t pegel = maske;
+                      if (self->io_expander != nullptr &&
+                          esp_io_expander_get_level(self->io_expander, maske, &pegel) == ESP_OK) {
+                          uint32_t gedrueckt = (~pegel) & maske;      // gedrueckt = Pegel 0
+                          uint32_t neu = gedrueckt & ~vorher;         // gerade eben gedrueckt
+                          if (neu & K1) self->LautstaerkeAendern(+10);
+                          if (neu & K3) self->LautstaerkeAendern(-10);
+                          if (neu & K2) Application::GetInstance().ToggleChatState();   // zuhoeren wie nach "Jarvis"
+                          // gedrueckt halten: alle 0,3 s weiter lauter/leiser
+                          if (gedrueckt & (K1 | K3)) {
+                              gehalten++;
+                              if (gehalten > 12 && gehalten % 8 == 0) {
+                                  self->LautstaerkeAendern((gedrueckt & K1) ? +10 : -10);
+                              }
+                          } else {
+                              gehalten = 0;
+                          }
+                          vorher = gedrueckt;
+                      }
+                      vTaskDelay(pdMS_TO_TICKS(40));
+                  }
+              }
+              void StarteKnoepfe() {
+                  xTaskCreate(KnoepfeTask, "knoepfe", 4096, this, 3, nullptr);
+              }
+          """
+          marke = "public:\n    CustomBoard()"
+          if t.count(marke) != 1 or t.count("InitializeButtons();") != 1:
+              sys.exit("FEHLER: Stelle fuer die Knoepfe nicht gefunden")
+          t = t.replace(marke, knoepfe + marke, 1)
+          t = t.replace("InitializeButtons();", "InitializeButtons();\n        StarteKnoepfe();", 1)
+          if '#include "assets/lang_config.h"' not in t:
+              t = t.replace('#include "config.h"', '#include "config.h"\n#include "assets/lang_config.h"', 1)
           open(pfad, "w", encoding="utf-8").write(t)
           print("Board nutzt jetzt die Knubbel-Augen (LCD)")
           # Bild um 180 Grad drehen: Kabel kommt dann unten aus dem Display (Jean 02.12.)
